@@ -1,9 +1,10 @@
 import AppKit
 import ServiceManagement
 
-// Mclaude: Claude Code usage in the menu bar: the 5-hour session window and the 7-day window.
-// The numbers come from ~/.claude/rate-limits.json, which the Claude Code status line script
-// (~/.claude/hooks/statusline.mjs, saveRateLimits) writes from its stdin `rate_limits` on every render.
+// Mquota: Claude Code usage in the menu bar: the 5-hour session window and the 7-day window.
+// The numbers come from ~/.claude/rate-limits.json, which the Claude Code status line command
+// writes from its stdin `rate_limits` on every render: either Mquota itself (see "status line hook" below)
+// or a script of the user's own that writes the same file.
 // So they are as fresh as the last status line update of any open Claude Code session.
 
 /// One rate limit window. `used` is 0...100. `resetsAt` is nil when unknown or already passed.
@@ -18,7 +19,12 @@ struct Usage {
     var updated: Date?
 }
 
-let cacheFile = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".claude/rate-limits.json")
+/// The Claude Code config folder. `MQUOTA_CLAUDE_DIR` points it elsewhere, for tests.
+let claudeDir = URL(fileURLWithPath: ProcessInfo.processInfo.environment["MQUOTA_CLAUDE_DIR"] ?? NSHomeDirectory() + "/.claude")
+let cacheFile = claudeDir.appendingPathComponent("rate-limits.json")
+let settingsFile = claudeDir.appendingPathComponent("settings.json")
+/// Holds the status line command that was set before the hook, so the hook can run it and removal can restore it.
+let hookFile = claudeDir.appendingPathComponent("mquota.json")
 
 func readUsage(now: Date = Date()) -> Usage {
     guard let data = try? Data(contentsOf: cacheFile),
@@ -39,7 +45,7 @@ func readUsage(now: Date = Date()) -> Usage {
 func percent(_ w: Window?) -> String { w.map { "\(Int($0.used.rounded()))%" } ?? "–" }
 
 /// A window counts as nearly used up from this percentage: its value is then drawn in red.
-/// Change it with `defaults write com.marcel.mclaude warnAt 80`, or for one run with `-warnAt 80`.
+/// Change it with `defaults write com.marcelcarabin.mquota warnAt 80`, or for one run with `-warnAt 80`.
 let warnAt: Double = { let v = UserDefaults.standard.double(forKey: "warnAt"); return v > 0 ? v : 90 }()
 
 func isHigh(_ w: Window?) -> Bool { (w?.used ?? 0) >= warnAt }
@@ -109,12 +115,124 @@ func render(_ bar: Bar, textColor: NSColor = .black) -> NSImage {
     return image
 }
 
+// ---- status line hook -----------------------------------------------------
+// Claude Code gives its rate limits only to the status line command, on stdin. So Mquota can set itself
+// as that command (`Mquota --statusline`): it saves the numbers, then runs the command that was set before
+// and passes its output on. Without an earlier command it prints a short line of its own.
+
+/// Marks a status line command as this hook, wherever the app is.
+let hookMarker = "/Contents/MacOS/Mquota\" --statusline"
+let hookCommand = "\"\(Bundle.main.executablePath ?? CommandLine.arguments[0])\" --statusline"
+
+enum HookError: LocalizedError {
+    case badSettings, translocated
+    var errorDescription: String? {
+        switch self {
+        case .badSettings: return "\(settingsFile.path) is not valid JSON. Mquota did not change it."
+        case .translocated: return "Move Mquota to the Applications folder and open it again first."
+        }
+    }
+}
+
+func readJSON(_ url: URL) -> [String: Any]? {
+    guard let data = try? Data(contentsOf: url) else { return nil }
+    return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+}
+
+func writeJSON(_ object: [String: Any], to url: URL, pretty: Bool = false) throws {
+    var options: JSONSerialization.WritingOptions = [.withoutEscapingSlashes]
+    if pretty { options.formUnion([.prettyPrinted, .sortedKeys]) }
+    // A settings file that is a link (dotfiles) stays a link: the file it points to is replaced.
+    try JSONSerialization.data(withJSONObject: object, options: options).write(to: url.resolvingSymlinksInPath(), options: .atomic)
+}
+
+func statusLineCommand() -> String? {
+    (readJSON(settingsFile)?["statusLine"] as? [String: Any])?["command"] as? String
+}
+
+func hookInstalled() -> Bool { statusLineCommand()?.contains(hookMarker) ?? false }
+
+/// Sets or removes the hook in settings.json. The file as it was is kept as settings.json.mquota-backup.
+func setHook(_ on: Bool) throws {
+    let fm = FileManager.default
+    let exists = fm.fileExists(atPath: settingsFile.path)
+    guard var settings = exists ? readJSON(settingsFile) : [:] else { throw HookError.badSettings }
+    var line = settings["statusLine"] as? [String: Any] ?? [:]
+    let current = line["command"] as? String
+    let ours = current?.contains(hookMarker) ?? false
+    if on {
+        // A quarantined app runs from a random read-only path that is gone after it quits.
+        if hookCommand.contains("/AppTranslocation/") { throw HookError.translocated }
+        if current == hookCommand { return }
+        try fm.createDirectory(at: claudeDir, withIntermediateDirectories: true)
+        if !ours { try writeJSON(current.map { ["wrapped": $0] } ?? [:], to: hookFile) }
+        line["type"] = "command"
+        line["command"] = hookCommand
+        settings["statusLine"] = line
+    } else {
+        guard ours else { return }
+        if let wrapped = readJSON(hookFile)?["wrapped"] as? String {
+            line["command"] = wrapped
+            settings["statusLine"] = line
+        } else {
+            settings["statusLine"] = nil
+        }
+    }
+    if exists {
+        let backup = settingsFile.appendingPathExtension("mquota-backup")
+        try? fm.removeItem(at: backup)
+        try fm.copyItem(at: settingsFile.resolvingSymlinksInPath(), to: backup)
+    }
+    try writeJSON(settings, to: settingsFile, pretty: true)
+    if !on { try? fm.removeItem(at: hookFile) }
+}
+
+/// Merges one session's `rate_limits` into the cache file. Several sessions write it, and an idle one may hold
+/// old numbers: per window, the later reset wins, and within the same reset the higher percentage wins.
+func saveRateLimits(_ limits: [String: Any]) {
+    func number(_ v: Any?) -> Double? { (v as? NSNumber)?.doubleValue }
+    let old = readJSON(cacheFile)?["rate_limits"] as? [String: Any] ?? [:]
+    var out = old
+    for (key, value) in limits {
+        guard let w = value as? [String: Any], let used = number(w["used_percentage"]) else { continue }
+        let o = old[key] as? [String: Any]
+        let reset = number(w["resets_at"]) ?? 0, oldReset = number(o?["resets_at"]) ?? 0
+        if o == nil || reset > oldReset || (reset == oldReset && used >= (number(o?["used_percentage"]) ?? 0)) { out[key] = w }
+    }
+    try? writeJSON(["updated_at": Int(Date().timeIntervalSince1970), "rate_limits": out], to: cacheFile)
+}
+
+/// `Mquota --statusline`: the status line command itself. It must never fail loudly: Claude Code shows what it prints.
+func runStatusLine() -> Never {
+    let input = FileHandle.standardInput.readDataToEndOfFile()
+    let root = (try? JSONSerialization.jsonObject(with: input)) as? [String: Any] ?? [:]
+    if let limits = root["rate_limits"] as? [String: Any] { saveRateLimits(limits) }
+    if let wrapped = readJSON(hookFile)?["wrapped"] as? String {
+        signal(SIGPIPE, SIG_IGN)   // the earlier command may quit without reading its stdin
+        let process = Process(), pipe = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", wrapped]
+        process.standardInput = pipe
+        do { try process.run() } catch { exit(0) }
+        try? pipe.fileHandleForWriting.write(contentsOf: input)
+        try? pipe.fileHandleForWriting.close()
+        process.waitUntilExit()
+        exit(process.terminationStatus)
+    }
+    let model = (root["model"] as? [String: Any])?["display_name"] as? String
+    let folder = ((root["workspace"] as? [String: Any])?["current_dir"] as? String).map { ($0 as NSString).lastPathComponent }
+    let usage = readUsage()
+    print(([model, folder].compactMap { $0 } + ["5h \(percent(usage.session))", "7d \(percent(usage.week))"]).joined(separator: " · "))
+    exit(0)
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     let sessionItem = NSMenuItem(title: "Session (5h): –", action: nil, keyEquivalent: "")
     let weekItem = NSMenuItem(title: "Week: –", action: nil, keyEquivalent: "")
     let updatedItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     let loginItem = NSMenuItem(title: "Launch at Login", action: #selector(toggleLogin), keyEquivalent: "")
+    let hookItem = NSMenuItem(title: "Status Line Hook", action: #selector(toggleHook), keyEquivalent: "")
 
     func applicationDidFinishLaunching(_ note: Notification) {
         let menu = NSMenu()
@@ -125,9 +243,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
         loginItem.target = self
         menu.addItem(loginItem)
+        hookItem.target = self
+        hookItem.toolTip = "Lets Claude Code report its usage to Mquota. Your own status line keeps working."
+        menu.addItem(hookItem)
         menu.addItem(.separator())
-        menu.addItem(NSMenuItem(title: "Quit Mclaude", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        menu.addItem(NSMenuItem(title: "Quit Mquota", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         item.menu = menu
+        // The app was moved since the hook was set: point the hook at where it is now.
+        if hookInstalled() { try? setHook(true) }
         refresh()
         let timer = Timer(timeInterval: 5, repeats: true) { [weak self] _ in self?.refresh() }
         timer.tolerance = 1
@@ -144,7 +267,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             updatedItem.title = Date().timeIntervalSince(updated) < 60 ? "Updated just now"
                 : "Updated \(f.localizedString(for: updated, relativeTo: Date()))"
         } else {
-            updatedItem.title = "No data yet: use a Claude Code session"
+            updatedItem.title = hookInstalled() ? "No data yet: use a Claude Code session" : "No data yet: turn on Status Line Hook"
         }
         // A red value needs a picture with its own colours, so the text follows the menu bar's light or dark look itself.
         let dark = item.button?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
@@ -154,6 +277,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuWillOpen(_ menu: NSMenu) {
         loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        hookItem.state = hookInstalled() ? .on : .off
         refresh()
     }
 
@@ -162,12 +286,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if SMAppService.mainApp.status == .enabled { try SMAppService.mainApp.unregister() }
             else { try SMAppService.mainApp.register() }
         } catch {
-            NSLog("Mclaude: launch at login: \(error.localizedDescription)")
+            NSLog("Mquota: launch at login: \(error.localizedDescription)")
+        }
+    }
+
+    @objc func toggleHook() {
+        do {
+            try setHook(!hookInstalled())
+        } catch {
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.messageText = "Status line hook not changed"
+            alert.informativeText = error.localizedDescription
+            alert.runModal()
         }
     }
 }
 
-// `Mclaude --login on|off` sets launch at login without opening the menu.
+// `Mquota --statusline` is what Claude Code runs as its status line command once the hook is set.
+if CommandLine.arguments.contains("--statusline") { runStatusLine() }
+
+// `Mquota --hook on|off|status` sets, removes or reports the status line hook without opening the menu.
+if let i = CommandLine.arguments.firstIndex(of: "--hook") {
+    do {
+        switch CommandLine.arguments.dropFirst(i + 1).first {
+        case "on": try setHook(true)
+        case "off": try setHook(false)
+        default: break
+        }
+    } catch {
+        print("error: \(error.localizedDescription)")
+        exit(1)
+    }
+    print("status line hook: \(hookInstalled() ? "on" : "off")")
+    exit(0)
+}
+
+// `Mquota --login on|off` sets launch at login without opening the menu.
 if let i = CommandLine.arguments.firstIndex(of: "--login") {
     let on = CommandLine.arguments.dropFirst(i + 1).first != "off"
     do {
@@ -179,7 +334,7 @@ if let i = CommandLine.arguments.firstIndex(of: "--login") {
     exit(SMAppService.mainApp.status == .enabled ? 0 : 1)
 }
 
-// `Mclaude --dump [file.png]` prints one reading and optionally saves the menu bar picture; used to check a build.
+// `Mquota --dump [file.png]` prints one reading and optionally saves the menu bar picture; used to check a build.
 if CommandLine.arguments.contains("--dump") {
     let usage = readUsage()
     print(menuLine("Session (5h)", usage.session))
