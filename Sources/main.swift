@@ -179,9 +179,13 @@ func setHook(_ on: Bool) throws {
         }
     }
     if exists {
-        let backup = settingsFile.appendingPathExtension("mquota-backup")
-        try? fm.removeItem(at: backup)
-        try fm.copyItem(at: settingsFile.resolvingSymlinksInPath(), to: backup)
+        let source = settingsFile.resolvingSymlinksInPath()
+        // The first backup is the pristine original and is never overwritten; the second one is the file before the last change.
+        let original = settingsFile.appendingPathExtension("mquota-backup")
+        if !fm.fileExists(atPath: original.path) { try fm.copyItem(at: source, to: original) }
+        let last = settingsFile.appendingPathExtension("mquota-backup-last")
+        try? fm.removeItem(at: last)
+        try fm.copyItem(at: source, to: last)
     }
     try writeJSON(settings, to: settingsFile, pretty: true)
     if !on { try? fm.removeItem(at: hookFile) }
@@ -191,6 +195,10 @@ func setHook(_ on: Bool) throws {
 /// old numbers: per window, the later reset wins, and within the same reset the higher percentage wins.
 func saveRateLimits(_ limits: [String: Any]) {
     func number(_ v: Any?) -> Double? { (v as? NSNumber)?.doubleValue }
+    // An exclusive lock keeps concurrent sessions from overwriting each other's merge; writeJSON itself is atomic.
+    let lock = open(cacheFile.path + ".lock", O_CREAT | O_RDWR, 0o600)
+    if lock >= 0 { flock(lock, LOCK_EX) }
+    defer { if lock >= 0 { close(lock) } }   // closing releases the lock
     let old = readJSON(cacheFile)?["rate_limits"] as? [String: Any] ?? [:]
     var out = old
     for (key, value) in limits {
